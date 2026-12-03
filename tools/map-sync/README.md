@@ -99,12 +99,41 @@ taking the collection from 445 to 528 markers. Dining and lint items are still o
 
 ## Next steps
 
-- [ ] Find out where the existing scraper lives (Cloud Functions? private repo?) and choose the host.
+- [x] Schedule it: weekly report + review-gated apply in GitHub Actions (see "Scheduled runs"). Moving it next to the existing nightly scraper is still an option.
 - [x] Apply step through `firebase-admin`, with a backup, precondition checks, a circuit breaker and `--restore` (`apply_changeset.py`).
 - [ ] Switch removals to soft-delete (`hidden`/`staleSince` after N misses) before running unattended; the app would need to skip `hidden` docs.
 - [ ] Fix the remaining lint: mojibake (`Safeway�`, `People� Park`), the Tolman nap pod, renamed buildings, string coordinates on `GN @ 2607 Hearst Ave`, and trailing-space `address ` fields.
 - [ ] Add a `Dining Halls` metadata doc for Cub Market, Gateway Café and Qualcomm Café.
 - [ ] Decide on the frozen categories (water, waste, microwave, gardens, printers, nap pods). Either do a one-time manual audit against current pages, or ask Basic Needs and the Library for a maintained list.
+
+## Scheduled runs (GitHub Actions)
+
+`.github/workflows/map-sync.yml` runs the check every Monday at 15:00 UTC and on demand
+(**Actions → Map sync → Run workflow**). It never writes Firestore on its own:
+
+1. **Report** (scheduled or manual with no inputs): runs `map_sync.py`, uploads `report.md`,
+   `report.json` and `changeset.json` as the `map-sync-report` artifact (kept 30 days), and
+   rewrites the body of the open issue labelled `map-sync` (created on the first run).
+   It adds a comment only when there are changes to apply or a source failed, and the run fails
+   if any source errored so a broken parser is noticed.
+2. **Apply** (manual): after reviewing a report, apply exactly that run's change set:
+   ```bash
+   gh workflow run map-sync.yml -f apply_run_id=<report run id>
+   gh workflow run map-sync.yml -f apply_run_id=<report run id> -f dry_run=true   # backup + checks + plan only
+   ```
+   The backup, change set and log are uploaded as `map-sync-backup` (kept 90 days).
+3. **Restore** (manual): undo an apply run from its backup:
+   ```bash
+   gh workflow run map-sync.yml -f restore_run_id=<apply run id>
+   ```
+
+Setup (once, by a repo admin):
+- Secret `FIREBASE_API_KEY`: the `API_KEY` from `GoogleService-Info.plist` (that file isn't
+  committed, so CI can't read it). Needed for every run.
+- Secret `FIREBASE_SERVICE_ACCOUNT`: the full service-account JSON. Needed only to apply or restore.
+- Optional: add required reviewers to the `map-sync-apply` environment
+  (Settings → Environments) so every write needs a second approval.
+- The schedule only runs from `master`, and GitHub pauses it after 60 days without repo activity.
 
 ## Applying changes to Firestore
 
