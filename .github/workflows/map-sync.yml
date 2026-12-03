@@ -1,0 +1,220 @@
+# Keeps the Home-tab map data (Firestore "Map Marker") in sync with campus sources.
+# See tools/map-sync/README.md → "Scheduled runs".
+#
+# - Weekly (and on demand): run map_sync.py, upload report + change set as an
+#   artifact, and rewrite the "map-sync" tracking issue. Never writes Firestore.
+# - Run workflow with apply_run_id=<report run id>: apply exactly that run's
+#   reviewed change set (backup first, precondition checks, circuit breaker).
+# - Run workflow with restore_run_id=<apply run id>: undo that apply from its backup.
+#
+# Secrets: FIREBASE_API_KEY (public web key, for reads)
+#          FIREBASE_SERVICE_ACCOUNT (service-account JSON, for apply/restore only)
+name: Map sync
+
+on:
+  schedule:
+    - cron: "0 15 * * 1" # Mondays 15:00 UTC (7–8 am Pacific)
+  workflow_dispatch:
+    inputs:
+      apply_run_id:
+        description: "Apply the change set from this report run id (blank = just run the report)"
+        required: false
+        default: ""
+      restore_run_id:
+        description: "Undo the apply run with this id, using its backup"
+        required: false
+        default: ""
+      dry_run:
+        description: "With apply/restore: back up, check and print the plan without writing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: map-sync
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.12"
+  TOOL_DIR: tools/map-sync
+  ISSUE_LABEL: map-sync
+  ISSUE_TITLE: "Map data sync report"
+
+jobs:
+  report:
+    if: github.event_name == 'schedule' || (inputs.apply_run_id == '' && inputs.restore_run_id == '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    env:
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Run map_sync
+        working-directory: ${{ env.TOOL_DIR }}
+        env:
+          FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY }}
+        run: |
+          if [ -z "$FIREBASE_API_KEY" ]; then
+            echo "::error::Set the FIREBASE_API_KEY repo secret (API_KEY from GoogleService-Info.plist)."
+            exit 1
+          fi
+          mkdir -p runs
+          python3 map_sync.py --out runs/report --changeset runs/changeset.json
+          python3 ci_summary.py body runs --run-url "$RUN_URL" --run-id "$GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: map-sync-report
+          path: |
+            ${{ env.TOOL_DIR }}/runs/report.json
+            ${{ env.TOOL_DIR }}/runs/report.md
+            ${{ env.TOOL_DIR }}/runs/changeset.json
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Update tracking issue
+        working-directory: ${{ env.TOOL_DIR }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh label create "$ISSUE_LABEL" --color 0E8A16 \
+            --description "Automated map data sync reports" 2>/dev/null || true
+          python3 ci_summary.py body runs --run-url "$RUN_URL" --run-id "$GITHUB_RUN_ID" > runs/body.md
+          python3 ci_summary.py comment runs --run-url "$RUN_URL" --run-id "$GITHUB_RUN_ID" > runs/comment.md
+          issue=$(gh issue list --label "$ISSUE_LABEL" --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -z "$issue" ]; then
+            gh issue create --title "$ISSUE_TITLE" --label "$ISSUE_LABEL" --body-file runs/body.md
+          else
+            gh issue edit "$issue" --body-file runs/body.md
+            if [ -s runs/comment.md ]; then
+              gh issue comment "$issue" --body-file runs/comment.md
+            fi
+          fi
+
+      - name: Fail if any source errored
+        working-directory: ${{ env.TOOL_DIR }}
+        run: |
+          errs=$(python3 -c 'import json; e = json.load(open("runs/report.json"))["source_errors"]; print("\n".join(f"{k}: {v}" for k, v in e.items()))')
+          if [ -n "$errs" ]; then
+            echo "::error::Some sources failed; their categories were not checked:"
+            echo "$errs"
+            exit 1
+          fi
+
+  apply:
+    if: github.event_name == 'workflow_dispatch' && (inputs.apply_run_id != '' || inputs.restore_run_id != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Add required reviewers to this environment (Settings → Environments) to gate writes.
+    environment: map-sync-apply
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    env:
+      APPLY_RUN_ID: ${{ inputs.apply_run_id }}
+      RESTORE_RUN_ID: ${{ inputs.restore_run_id }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Validate inputs
+        run: |
+          if [ -n "$APPLY_RUN_ID" ] && [ -n "$RESTORE_RUN_ID" ]; then
+            echo "::error::Pass apply_run_id or restore_run_id, not both."; exit 1
+          fi
+          for id in "$APPLY_RUN_ID" "$RESTORE_RUN_ID"; do
+            if [ -n "$id" ] && ! [[ "$id" =~ ^[0-9]+$ ]]; then
+              echo "::error::Run ids are numbers (the digits at the end of the run's URL)."; exit 1
+            fi
+          done
+
+      - name: Download reviewed change set
+        if: env.APPLY_RUN_ID != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: map-sync-report
+          path: ${{ env.TOOL_DIR }}/runs
+          run-id: ${{ inputs.apply_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download backup to restore
+        if: env.RESTORE_RUN_ID != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: map-sync-backup
+          path: ${{ env.TOOL_DIR }}/runs
+          run-id: ${{ inputs.restore_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Install firebase-admin
+        run: pip install "firebase-admin>=6,<7"
+
+      - name: Apply or restore
+        working-directory: ${{ env.TOOL_DIR }}
+        env:
+          FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY }}
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          if [ -z "$FIREBASE_API_KEY" ]; then
+            echo "::error::Set the FIREBASE_API_KEY repo secret."; exit 1
+          fi
+          args=(runs/changeset.json)
+          if [ "$DRY_RUN" != "true" ]; then
+            if [ -z "$FIREBASE_SERVICE_ACCOUNT" ]; then
+              echo "::error::Set the FIREBASE_SERVICE_ACCOUNT secret (service-account JSON) to write."; exit 1
+            fi
+            sa="$RUNNER_TEMP/sa.json"
+            printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > "$sa"
+            chmod 600 "$sa"
+            args+=(--credentials "$sa" --yes)
+          fi
+          if [ -n "$RESTORE_RUN_ID" ]; then
+            backup=$(ls runs/backup-*.json | head -n 1)
+            args+=(--restore "$backup")
+          fi
+          set -o pipefail
+          python3 apply_changeset.py "${args[@]}" | tee runs/apply.log
+          rm -f "$RUNNER_TEMP/sa.json"
+
+      - name: Upload backup and change set
+        if: always() && env.APPLY_RUN_ID != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: map-sync-backup
+          path: |
+            ${{ env.TOOL_DIR }}/runs/changeset.json
+            ${{ env.TOOL_DIR }}/runs/backup-*.json
+            ${{ env.TOOL_DIR }}/runs/apply.log
+          retention-days: 90
+          if-no-files-found: ignore
+
+      - name: Note on tracking issue
+        if: success() && env.DRY_RUN != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          issue=$(gh issue list --label "$ISSUE_LABEL" --state open --limit 1 --json number --jq '.[0].number // empty')
+          [ -z "$issue" ] && exit 0
+          if [ -n "$APPLY_RUN_ID" ]; then
+            msg="Applied the change set from run $APPLY_RUN_ID in [this run]($RUN_URL). To undo it:"$'\n\n```bash\n'"gh workflow run map-sync.yml -f restore_run_id=$GITHUB_RUN_ID"$'\n```'
+          else
+            msg="Restored the backup from apply run $RESTORE_RUN_ID in [this run]($RUN_URL)."
+          fi
+          gh issue comment "$issue" --body "$msg"
